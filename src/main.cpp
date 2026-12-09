@@ -27,7 +27,7 @@ const char *TRANSCRIBE_URL =
 // CHAT_MODEL_FALLBACK is retried once if the primary is rate-limited or
 // unavailable (OpenRouter's free tier deprecates/limits models often).
 const char *CHAT_MODEL = "google/gemma-4-31b-it:free";
-const char *CHAT_MODEL_FALLBACK = "google/gemma-4-26b-a4b-it:free";
+const char *CHAT_MODEL_FALLBACK = "nvidia/nemotron-3.5-super-vl:free";
 
 // TRANSCRIBE_MODEL is a free OpenRouter transcription model;
 // TRANSCRIBE_MODEL_FALLBACK is the cheapest paid one ($0.0000033/s of audio),
@@ -685,6 +685,16 @@ String transcribe(uint8_t *wav, size_t wavLength)
     text = response["text"].as<String>();
   }
 
+  // Some models add diarization/noise tags such as "<|speaker:0|> [noise]".
+  int tagStart;
+  while ((tagStart = text.indexOf("<|")) >= 0)
+  {
+    const int tagEnd = text.indexOf("|>", tagStart);
+    if (tagEnd < 0)
+      break;
+    text.remove(tagStart, tagEnd + 2 - tagStart);
+  }
+  text.replace("[noise]", "");
   text.trim();
 
   if (text.isEmpty())

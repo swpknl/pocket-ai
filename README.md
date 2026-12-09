@@ -88,7 +88,7 @@ Repeat on battery and USB power.
 ## Chat model
 
 Pinned to `google/gemma-4-31b-it:free` for chat responses, with a
-fallback to `google/gemma-4-26b-a4b-it:free` if the primary is
+fallback to `nvidia/nemotron-3.5-super-vl:free` if the primary is
 rate-limited, avoiding random selection of specialized models such as
 safety classifiers. Free availability and rate limits can change. The model
 returned by OpenRouter is logged in Serial Monitor for every successful
