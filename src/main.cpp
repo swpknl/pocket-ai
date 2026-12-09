@@ -20,14 +20,19 @@
 const char *CHAT_URL =
     "https://openrouter.ai/api/v1/chat/completions";
 
+// OpenCode Go (subscription) is tried first when OPENCODE_API_KEY is set.
+const char *OPENCODE_CHAT_URL =
+    "https://opencode.ai/inference/go/openai/v1/chat/completions";
+const char *OPENCODE_CHAT_MODEL = "grok-4.7";
+
 const char *TRANSCRIBE_URL =
     "https://openrouter.ai/api/v1/audio/transcriptions";
 
 // Pin chat models so the free router cannot select a safety classifier.
 // CHAT_MODEL_FALLBACK is retried once if the primary is rate-limited or
 // unavailable (OpenRouter's free tier deprecates/limits models often).
-const char *CHAT_MODEL = "google/gemma-4-31b-it:free";
-const char *CHAT_MODEL_FALLBACK = "nvidia/nemotron-3.5-super-vl:free";
+const char *CHAT_MODEL = "nvidia/nemotron-3.5-super-vl:free";
+const char *CHAT_MODEL_FALLBACK = "meta/muse-ember-1.1:free";
 
 // TRANSCRIBE_MODEL is a free OpenRouter transcription model;
 // TRANSCRIBE_MODEL_FALLBACK is the cheapest paid one ($0.0000033/s of audio),
@@ -352,7 +357,9 @@ bool postRequest(
     uint8_t *body,
     size_t bodyLength,
     JsonDocument &response,
-    int *statusOut = nullptr)
+    int *statusOut = nullptr,
+    const char *apiKey = OPENROUTER_API_KEY,
+    bool openCode = false)
 {
   WiFiClientSecure tls;
 
@@ -379,7 +386,20 @@ bool postRequest(
   http.addHeader("Accept", "application/json");
   http.addHeader(
       "Authorization",
-      String("Bearer ") + OPENROUTER_API_KEY);
+      String("Bearer ") + apiKey);
+
+  if (openCode)
+  {
+    // OpenCode Go rejects requests without a stable session ID.
+    char session[32];
+    snprintf(
+        session,
+        sizeof(session),
+        "pocket-ai-%012llx",
+        static_cast<unsigned long long>(ESP.getEfuseMac()));
+    http.addHeader("x-opencode-session", session);
+    http.setUserAgent("pocket-ai/1.0");
+  }
 
   const int status = http.POST(body, bodyLength);
 
@@ -458,16 +478,31 @@ void askQuestion(const String &question)
   Serial.println("\nQuestion: " + question);
   showStatus("Thinking...");
 
-  const char *models[] = {CHAT_MODEL, CHAT_MODEL_FALLBACK};
-  constexpr size_t modelCount = sizeof(models) / sizeof(models[0]);
+  struct ChatTarget
+  {
+    const char *url;
+    const char *key;
+    const char *model;
+  };
+
+  const ChatTarget allTargets[] = {
+      {OPENCODE_CHAT_URL, OPENCODE_API_KEY, OPENCODE_CHAT_MODEL},
+      {CHAT_URL, OPENROUTER_API_KEY, CHAT_MODEL},
+      {CHAT_URL, OPENROUTER_API_KEY, CHAT_MODEL_FALLBACK},
+  };
+
+  // Skip OpenCode Go when no key is configured.
+  const size_t firstTarget = strlen(OPENCODE_API_KEY) == 0 ? 1 : 0;
+  constexpr size_t targetCount =
+      sizeof(allTargets) / sizeof(allTargets[0]);
 
   JsonDocument response;
   bool ok = false;
   int status = 0;
 
-  for (size_t i = 0; i < modelCount; ++i)
+  for (size_t i = firstTarget; i < targetCount; ++i)
   {
-    if (i > 0)
+    if (i > firstTarget)
     {
       Serial.println("Retrying with fallback model...");
       showStatus("Retrying...");
@@ -478,7 +513,7 @@ void askQuestion(const String &question)
     {
       JsonDocument request;
 
-      request["model"] = models[i];
+      request["model"] = allTargets[i].model;
       request["stream"] = false;
       request["max_tokens"] = 1024;
 
@@ -503,13 +538,15 @@ void askQuestion(const String &question)
     response.clear();
 
     ok = postRequest(
-        CHAT_URL,
+        allTargets[i].url,
         "application/json",
         reinterpret_cast<uint8_t *>(
             const_cast<char *>(body.c_str())),
         body.length(),
         response,
-        &status);
+        &status,
+        allTargets[i].key,
+        allTargets[i].url == OPENCODE_CHAT_URL);
 
     if (ok || !isRetryableStatus(status))
       break;

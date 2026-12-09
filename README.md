@@ -9,7 +9,7 @@ LLM, shown on the built-in screen.
 1. Hold **Button A** and speak; release to stop recording (max 30 seconds).
 2. The recording is uploaded to [OpenRouter](https://openrouter.ai) for
    transcription by a speech-to-text model (`fish-audio/transcribe-2-pro:free`).
-3. The transcribed text is sent to a chat model (`google/gemma-4-31b-it:free`) and the
+3. The transcribed text is sent to a chat model (`nvidia/nemotron-3.5-super-vl:free`) and the
    reply is shown on screen.
 4. You can also type a question into the Serial Monitor instead of speaking;
    the reply is shown the same way.
@@ -87,9 +87,12 @@ Repeat on battery and USB power.
 
 ## Chat model
 
-Pinned to `google/gemma-4-31b-it:free` for chat responses, with a
-fallback to `nvidia/nemotron-3.5-super-vl:free` if the primary is
-rate-limited, avoiding random selection of specialized models such as
+If `OPENCODE_API_KEY` is set in `secrets.h`, chat first uses `grok-4.7` via
+an OpenCode Go subscription (the request sends the required
+`x-opencode-session` header). On a rate limit or error it falls back to
+`nvidia/nemotron-3.5-super-vl:free` on OpenRouter, then
+`meta/muse-ember-1.1:free`. With no OpenCode key, only the OpenRouter models
+are used. Models are pinned, avoiding random selection of specialized models such as
 safety classifiers. Free availability and rate limits can change. The model
 returned by OpenRouter is logged in Serial Monitor for every successful
 chat response, including empty answers.
