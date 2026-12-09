@@ -26,15 +26,14 @@ const char *TRANSCRIBE_URL =
 // Pin chat models so the free router cannot select a safety classifier.
 // CHAT_MODEL_FALLBACK is retried once if the primary is rate-limited or
 // unavailable (OpenRouter's free tier deprecates/limits models often).
-const char *CHAT_MODEL = "inclusionai/ling-3.0-flash-vl:free";
-const char *CHAT_MODEL_FALLBACK = "meta-llama/llama-3.3-70b-instruct:free";
+const char *CHAT_MODEL = "google/gemma-4-31b-it:free";
+const char *CHAT_MODEL_FALLBACK = "google/gemma-4-26b-a4b-it:free";
 
-// TRANSCRIBE_MODEL is the cheapest OpenRouter transcription model at
-// $0.0000033/s of audio; TRANSCRIBE_MODEL_FALLBACK is the next cheapest
-// distinct model ($0.0000075/s), retried once if the primary is rate-limited
-// or unavailable.
-const char *TRANSCRIBE_MODEL = "openai/whisper-large-v3-turbo";
-const char *TRANSCRIBE_MODEL_FALLBACK = "openai/whisper-large-v3";
+// TRANSCRIBE_MODEL is a free OpenRouter transcription model;
+// TRANSCRIBE_MODEL_FALLBACK is the cheapest paid one ($0.0000033/s of audio),
+// retried once if the primary is rate-limited or unavailable.
+const char *TRANSCRIBE_MODEL = "fish-audio/transcribe-2-pro:free";
+const char *TRANSCRIBE_MODEL_FALLBACK = "openai/whisper-large-v3-turbo";
 
 constexpr uint32_t SAMPLE_RATE = 16000;
 constexpr unsigned long IDLE_SLEEP_MS = 2UL * 60UL * 1000UL;
