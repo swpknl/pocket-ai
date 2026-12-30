@@ -9,6 +9,9 @@
 #include <driver/gpio.h>
 #include <Preferences.h>
 #include <mbedtls/base64.h>
+#include <LittleFS.h>
+
+#include "ir_remote.h"
 
 #include "secrets.h"
 
@@ -64,7 +67,8 @@ enum class Screen
   Home,
   Text,
   Battery,
-  Status
+  Status,
+  Remote
 };
 
 Screen currentScreen = Screen::Home;
@@ -225,12 +229,12 @@ void drawHomeDynamic()
   M5.Display.print(buf);
 
   const long secs = (idleRemainingMs() + 999) / 1000;
-  M5.Display.setCursor(0, 5 * 16);
+  M5.Display.setCursor(0, 6 * 16);
   M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   snprintf(buf, sizeof(buf), "Sleep in %ld:%02ld", secs / 60, secs % 60);
   M5.Display.printf("%-19s", buf);
 
-  M5.Display.setCursor(0, 6 * 16);
+  M5.Display.setCursor(0, 7 * 16);
   if (low)
   {
     M5.Display.setTextColor(TFT_WHITE, TFT_RED);
@@ -263,6 +267,8 @@ void showHome()
   M5.Display.setCursor(0, 3 * 16);
   M5.Display.printf("2xA: %s", MODELS[modelIndex].label);
   M5.Display.setCursor(0, 4 * 16);
+  M5.Display.print("3xA: IR remote");
+  M5.Display.setCursor(0, 5 * 16);
   M5.Display.print(
       WiFi.status() == WL_CONNECTED
           ? "WiFi: connected"
@@ -1123,6 +1129,416 @@ void bShortAction(bool leaveAtEnd)
   }
 }
 
+// ---------- Infrared remote ----------
+// Menu on the tiny screen, driven by A only:
+//   tap = next item, hold = select, shake = back.
+
+constexpr size_t DEV_COUNT = 4;
+const char *const DEV_NAMES[DEV_COUNT] = {"TV", "AC", "Audio/Projector", "Other"};
+constexpr size_t MAX_BTN = 10;
+const char *const BTN_NAMES[] = {"Power", "Vol+", "Vol-", "Mute", "Ch+", "Ch-",
+                                 "Input", "OK", "Up", "Down"};
+
+struct IrButton
+{
+  bool used = false;
+  char name[13] = "";
+};
+IrButton irButtons[DEV_COUNT][MAX_BTN];
+bool irFsReady = false;
+
+// Common TV codes (published NEC-family and Sony values). They cover many
+// but not all sets; anything else can be learned.
+struct BuiltinCode
+{
+  const char *label;
+  uint8_t kind; // 0 = Samsung NEC, 1 = LG NEC, 2 = Sony 12-bit
+  uint32_t value;
+};
+const BuiltinCode BUILTIN[] = {
+    {"Samsung Power", 0, 0xE0E040BF}, {"Samsung Vol+", 0, 0xE0E0E01F},
+    {"Samsung Vol-", 0, 0xE0E0D02F},  {"Samsung Mute", 0, 0xE0E0F00F},
+    {"LG Power", 1, 0x20DF10EF},      {"LG Vol+", 1, 0x20DF40BF},
+    {"LG Vol-", 1, 0x20DFC03F},       {"LG Mute", 1, 0x20DF906F},
+    {"Sony Power", 2, 0xA90},         {"Sony Vol+", 2, 0x490},
+    {"Sony Vol-", 2, 0xC90},          {"Sony Mute", 2, 0x290},
+};
+constexpr size_t BUILTIN_COUNT = sizeof(BUILTIN) / sizeof(BUILTIN[0]);
+
+enum class RLevel
+{
+  Devices,
+  Buttons,
+  Builtin
+};
+enum class RKind
+{
+  Device,
+  Exit,
+  Saved,
+  Builtin,
+  BuiltinMenu,
+  TryAll,
+  Learn,
+  DeleteMode,
+  Back
+};
+struct RItem
+{
+  RKind kind;
+  int arg;
+  String label;
+};
+
+RLevel rLevel = RLevel::Devices;
+int rDev = 0;
+int rSel = 0;
+bool rDelete = false;
+String rToast;
+unsigned long rToastAt = 0;
+RItem rItems[32];
+int rCount = 0;
+
+String irPath(int dev, int slot)
+{
+  return String("/ir/") + dev + "_" + slot + ".bin";
+}
+
+// File layout: char name[12], uint16 count, uint16 timings[count].
+void irLoadIndex()
+{
+  if (!irFsReady)
+  {
+    irFsReady = LittleFS.begin(true);
+    if (irFsReady)
+      LittleFS.mkdir("/ir");
+  }
+
+  for (size_t d = 0; d < DEV_COUNT; ++d)
+    for (size_t b = 0; b < MAX_BTN; ++b)
+    {
+      irButtons[d][b].used = false;
+      if (!irFsReady)
+        continue;
+      File f = LittleFS.open(irPath(d, b), "r");
+      if (!f)
+        continue;
+      char name[12] = {0};
+      if (f.read(reinterpret_cast<uint8_t *>(name), 12) == 12)
+      {
+        irButtons[d][b].used = true;
+        strlcpy(irButtons[d][b].name, name, sizeof(irButtons[d][b].name));
+      }
+      f.close();
+    }
+}
+
+bool irSaveButton(int dev, int slot, const char *name,
+                  const uint16_t *timings, size_t count)
+{
+  File f = LittleFS.open(irPath(dev, slot), "w");
+  if (!f)
+    return false;
+  char hdr[12] = {0};
+  strlcpy(hdr, name, sizeof(hdr));
+  const uint16_t n = count;
+  f.write(reinterpret_cast<const uint8_t *>(hdr), 12);
+  f.write(reinterpret_cast<const uint8_t *>(&n), 2);
+  f.write(reinterpret_cast<const uint8_t *>(timings), count * 2);
+  f.close();
+  return true;
+}
+
+bool irSendSaved(int dev, int slot)
+{
+  File f = LittleFS.open(irPath(dev, slot), "r");
+  if (!f)
+    return false;
+  char name[12];
+  uint16_t n = 0;
+  f.read(reinterpret_cast<uint8_t *>(name), 12);
+  f.read(reinterpret_cast<uint8_t *>(&n), 2);
+  if (n == 0 || n > IR_MAX_TIMINGS)
+  {
+    f.close();
+    return false;
+  }
+  uint16_t *t = static_cast<uint16_t *>(malloc(n * 2));
+  if (!t)
+  {
+    f.close();
+    return false;
+  }
+  f.read(reinterpret_cast<uint8_t *>(t), n * 2);
+  f.close();
+  const bool ok = irSend(t, n);
+  free(t);
+  return ok;
+}
+
+bool irSendBuiltin(const BuiltinCode &c)
+{
+  uint16_t t[80];
+  size_t n;
+  if (c.kind == 0)
+    n = irBuildNec(t, 80, c.value, 4500, 4500);
+  else if (c.kind == 1)
+    n = irBuildNec(t, 80, c.value, 9000, 4500);
+  else
+    n = irBuildSony(t, 80, c.value, 12);
+
+  return irSend(t, n, c.kind == 2 ? 3 : 1, c.kind == 2 ? 25 : 40);
+}
+
+void remoteBuildItems()
+{
+  rCount = 0;
+  auto add = [](RKind k, int arg, const String &label)
+  {
+    if (rCount < 32)
+      rItems[rCount++] = {k, arg, label};
+  };
+
+  if (rLevel == RLevel::Devices)
+  {
+    for (size_t d = 0; d < DEV_COUNT; ++d)
+      add(RKind::Device, d, DEV_NAMES[d]);
+    add(RKind::Exit, 0, "< Exit");
+  }
+  else if (rLevel == RLevel::Buttons)
+  {
+    for (size_t b = 0; b < MAX_BTN; ++b)
+      if (irButtons[rDev][b].used)
+        add(RKind::Saved, b,
+            String(rDelete ? "x " : "") + irButtons[rDev][b].name);
+    if (!rDelete)
+    {
+      if (rDev == 0)
+      {
+        add(RKind::TryAll, 0, "Try all TV power");
+        add(RKind::BuiltinMenu, 0, "Built-in codes >");
+      }
+      add(RKind::Learn, 0, "+ Learn button");
+    }
+    add(RKind::DeleteMode, 0, rDelete ? "Done deleting" : "- Delete button");
+    add(RKind::Back, 0, "< Back");
+  }
+  else
+  {
+    for (size_t i = 0; i < BUILTIN_COUNT; ++i)
+      add(RKind::Builtin, i, BUILTIN[i].label);
+    add(RKind::Back, 0, "< Back");
+  }
+
+  if (rSel >= rCount)
+    rSel = rCount - 1;
+  if (rSel < 0)
+    rSel = 0;
+}
+
+void remoteDraw()
+{
+  currentScreen = Screen::Remote;
+  remoteBuildItems();
+
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextSize(2);
+
+  String title;
+  if (millis() - rToastAt < 2500 && !rToast.isEmpty())
+    title = rToast;
+  else if (rLevel == RLevel::Devices)
+    title = "Tap:next Hold:go";
+  else if (rLevel == RLevel::Builtin)
+    title = "TV built-in";
+  else
+    title = String(DEV_NAMES[rDev]) + (rDelete ? " DELETE" : "");
+
+  M5.Display.setCursor(0, 0);
+  M5.Display.setTextColor(TFT_BLACK, TFT_CYAN);
+  M5.Display.printf("%-19.19s", title.c_str());
+
+  const int rows = 7;
+  int first = rSel - rows / 2;
+  if (first > rCount - rows)
+    first = rCount - rows;
+  if (first < 0)
+    first = 0;
+
+  for (int r = 0; r < rows && first + r < rCount; ++r)
+  {
+    const bool sel = first + r == rSel;
+    M5.Display.setCursor(0, (r + 1) * 16);
+    M5.Display.setTextColor(sel ? TFT_BLACK : TFT_WHITE,
+                            sel ? TFT_WHITE : TFT_BLACK);
+    M5.Display.printf("%-19.19s", rItems[first + r].label.c_str());
+  }
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+}
+
+void remoteToast(const String &text)
+{
+  rToast = text;
+  rToastAt = millis();
+}
+
+void openRemote()
+{
+  irLoadIndex();
+  rLevel = RLevel::Devices;
+  rSel = 0;
+  rDelete = false;
+  rToast = "";
+  remoteDraw();
+}
+
+bool learnCancel()
+{
+  M5.update();
+  return M5.BtnA.wasPressed() || shakeDetected();
+}
+
+void remoteLearn()
+{
+  int slot = -1;
+  for (size_t b = 0; b < MAX_BTN; ++b)
+    if (!irButtons[rDev][b].used)
+    {
+      slot = b;
+      break;
+    }
+  if (slot < 0)
+  {
+    remoteToast("Full: delete one");
+    return;
+  }
+
+  // First default name not already used on this device.
+  String name;
+  for (size_t i = 0; i < sizeof(BTN_NAMES) / sizeof(BTN_NAMES[0]); ++i)
+  {
+    bool taken = false;
+    for (size_t b = 0; b < MAX_BTN; ++b)
+      if (irButtons[rDev][b].used &&
+          strcmp(irButtons[rDev][b].name, BTN_NAMES[i]) == 0)
+        taken = true;
+    if (!taken)
+    {
+      name = BTN_NAMES[i];
+      break;
+    }
+  }
+  if (name.isEmpty())
+    name = String("Btn") + (slot + 1);
+
+  showStatus(
+      String("Learning ") + name +
+      "\nPoint your remote\nat the stick and\npress ONE button.\n"
+      "Tap A: cancel");
+
+  uint16_t *t = static_cast<uint16_t *>(malloc(IR_MAX_TIMINGS * 2));
+  if (!t)
+  {
+    remoteToast("Out of memory");
+    return;
+  }
+
+  const size_t n = irLearn(t, IR_MAX_TIMINGS, 15000, learnCancel);
+
+  if (n == 0)
+    remoteToast("Nothing received");
+  else if (!irSaveButton(rDev, slot, name.c_str(), t, n))
+    remoteToast("Save failed");
+  else
+  {
+    irLoadIndex();
+    Serial.printf("Learned %s: %u timings\n", name.c_str(),
+                  static_cast<unsigned>(n));
+    remoteToast(String("Learned ") + name);
+  }
+  free(t);
+}
+
+void remoteSelect()
+{
+  remoteBuildItems();
+  const RItem item = rItems[rSel];
+
+  switch (item.kind)
+  {
+  case RKind::Device:
+    rDev = item.arg;
+    rLevel = RLevel::Buttons;
+    rSel = 0;
+    rDelete = false;
+    break;
+  case RKind::Exit:
+    showHome();
+    return;
+  case RKind::Saved:
+    if (rDelete)
+    {
+      LittleFS.remove(irPath(rDev, item.arg));
+      irLoadIndex();
+      remoteToast("Deleted");
+    }
+    else
+      remoteToast(irSendSaved(rDev, item.arg) ? "Sent " + item.label
+                                              : "Send failed");
+    break;
+  case RKind::Builtin:
+    remoteToast(irSendBuiltin(BUILTIN[item.arg]) ? "Sent " + item.label
+                                                 : "Send failed");
+    break;
+  case RKind::BuiltinMenu:
+    rLevel = RLevel::Builtin;
+    rSel = 0;
+    break;
+  case RKind::TryAll:
+    for (size_t i = 0; i < BUILTIN_COUNT; ++i)
+      if (strstr(BUILTIN[i].label, "Power"))
+      {
+        irSendBuiltin(BUILTIN[i]);
+        delay(400);
+      }
+    remoteToast("Sent all power");
+    break;
+  case RKind::Learn:
+    remoteLearn();
+    break;
+  case RKind::DeleteMode:
+    rDelete = !rDelete;
+    rSel = 0;
+    break;
+  case RKind::Back:
+    rLevel = rLevel == RLevel::Builtin ? RLevel::Buttons : RLevel::Devices;
+    rSel = 0;
+    rDelete = false;
+    break;
+  }
+  remoteDraw();
+}
+
+void remoteNext()
+{
+  remoteBuildItems();
+  rSel = (rSel + 1) % rCount;
+  remoteDraw();
+}
+
+void remoteBack()
+{
+  if (rLevel == RLevel::Devices)
+  {
+    showHome();
+    return;
+  }
+  rLevel = rLevel == RLevel::Builtin ? RLevel::Buttons : RLevel::Devices;
+  rSel = 0;
+  rDelete = false;
+  remoteDraw();
+}
+
 // ---------- Main loop ----------
 
 void loop()
@@ -1150,7 +1566,24 @@ void loop()
     // a navigation tap and holding for A_HOLD_MS starts recording.
     const bool tapMode = currentScreen != Screen::Status;
 
-    if (!tapMode)
+    if (currentScreen == Screen::Remote)
+    {
+      // Menu: tap = next, hold = select, shake = back (no double-tap delay).
+      if (M5.BtnA.isPressed() && M5.BtnA.pressedFor(A_HOLD_MS))
+      {
+        remoteSelect();
+        resetButtonState();
+        return;
+      }
+      if (M5.BtnA.wasReleased() && !M5.BtnA.wasReleasefor(A_HOLD_MS))
+        remoteNext();
+      if (shakeDetected())
+      {
+        remoteBack();
+        lastActivity = millis();
+      }
+    }
+    else if (!tapMode)
     {
       if (M5.BtnA.wasPressed())
       {
@@ -1180,6 +1613,10 @@ void loop()
         if (tapCount == 1)
         {
           bShortAction(true);
+        }
+        else if (tapCount >= 3)
+        {
+          openRemote();
         }
         else
         {
