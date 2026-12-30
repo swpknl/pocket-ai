@@ -142,7 +142,7 @@ void showPage()
   // Default font at size 2: 12 pixels wide, 16 high.
   const int charWidth = 12;
   const int lineHeight = 16;
-  const int footerHeight = 20;
+  const int footerHeight = 36;
 
   const int columns =
       M5.Display.width() / charWidth;
@@ -180,12 +180,14 @@ void showPage()
 
   M5.Display.setCursor(
       0,
-      M5.Display.height() - lineHeight);
+      M5.Display.height() - 2 * lineHeight);
 
   M5.Display.print(
       nextPageStart < screenText.length()
-          ? "Tap A:next Hold:ask"
-          : "Tap A:home Hold:ask");
+          ? "A:next  B:prev"
+          : "A:home  B:prev");
+  M5.Display.setCursor(0, M5.Display.height() - lineHeight);
+  M5.Display.print("Hold A: ask");
 }
 
 void showMessage(const String &text)
@@ -245,8 +247,8 @@ void drawHomeDynamic()
   }
   else
   {
-    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    M5.Display.printf("%-19s", "");
+    M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    M5.Display.printf("%-19s", "B hold 3s: sleep");
   }
 
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -271,7 +273,7 @@ void showHome()
   M5.Display.setCursor(0, 3 * 16);
   M5.Display.printf("2xA: %s", MODELS[modelIndex].label);
   M5.Display.setCursor(0, 4 * 16);
-  M5.Display.print("3xA: IR remote");
+  M5.Display.print("3xA or B: IR remote");
   M5.Display.setCursor(0, 5 * 16);
   M5.Display.print(
       WiFi.status() == WL_CONNECTED
@@ -339,7 +341,7 @@ void showBatteryPage()
   if (batteryLow())
     M5.Display.println("LOW - please charge");
 
-  M5.Display.println("Tap A: home");
+  M5.Display.println("Tap A or B: home");
   M5.Display.println("Hold A: ask");
 }
 
@@ -421,7 +423,7 @@ bool usbPowered()
 
 void dockSleep()
 {
-  showStatus("Charging...\nTap A to wake");
+  showStatus("Charging...\nTap A or B to wake");
   delay(1000);
 
   WiFi.disconnect(true);
@@ -1019,7 +1021,7 @@ void recordQuestion()
   lastShake = millis(); // grace period so pressing A doesn't cancel
 
   showStatus(
-      String("Recording...\nRelease A\nto send.\nShake: cancel"));
+      String("Recording...\nRelease A\nto send.\nShake/B: cancel"));
 
   while (samples + CHUNK_SAMPLES <= MAX_SAMPLES)
   {
@@ -1028,7 +1030,7 @@ void recordQuestion()
     if (!M5.BtnA.isPressed())
       break;
 
-    if (shakeDetected())
+    if (shakeDetected() || M5.BtnB.wasPressed())
     {
       cancelled = true;
       break;
@@ -1422,7 +1424,7 @@ void remoteDraw()
   if (millis() - rToastAt < 2500 && !rToast.isEmpty())
     title = rToast;
   else if (rLevel == RLevel::Devices)
-    title = "Tap:next Hold:go";
+    title = "IR remote";
   else if (rLevel == RLevel::Numbers)
     title = "Sony TV numbers";
   else
@@ -1432,7 +1434,7 @@ void remoteDraw()
   M5.Display.setTextColor(TFT_BLACK, TFT_CYAN);
   M5.Display.printf("%-19.19s", title.c_str());
 
-  const int rows = 7;
+  const int rows = 6;
   int first = rSel - rows / 2;
   if (first > rCount - rows)
     first = rCount - rows;
@@ -1447,6 +1449,9 @@ void remoteDraw()
                             sel ? TFT_WHITE : TFT_BLACK);
     M5.Display.printf("%-19.19s", rItems[first + r].label.c_str());
   }
+  M5.Display.setCursor(0, 7 * 16);
+  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  M5.Display.print("A:down B:up hold:go");
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 }
 
@@ -1474,7 +1479,7 @@ void openRemote()
 bool learnCancel()
 {
   M5.update();
-  return M5.BtnA.wasPressed() || shakeDetected();
+  return M5.BtnA.wasPressed() || M5.BtnB.wasPressed() || shakeDetected();
 }
 
 void remoteLearn()
@@ -1517,7 +1522,7 @@ void remoteLearn()
   showStatus(
       String("Learning ") + name +
       "\nPoint your remote\nat the stick and\npress ONE button.\n"
-      "Tap A: cancel");
+      "Tap A or B: cancel");
 
   uint16_t *t = static_cast<uint16_t *>(malloc(IR_MAX_TIMINGS * 2));
   if (!t)
