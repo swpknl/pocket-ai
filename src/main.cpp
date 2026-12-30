@@ -78,6 +78,8 @@ String serialQuestion;
 
 size_t pageStart = 0;
 size_t nextPageStart = 0;
+size_t pageStack[64];
+int pageDepth = 0;
 
 bool waitForARelease = false;
 bool waitForBRelease = false;
@@ -190,6 +192,7 @@ void showMessage(const String &text)
 {
   screenText = text;
   pageStart = 0;
+  pageDepth = 0;
 
   showPage();
   Serial.println(text);
@@ -253,6 +256,7 @@ void drawHomeDynamic()
 void showHome()
 {
   currentScreen = Screen::Home;
+  M5.Power.setExtOutput(false, m5::ext_none); // IR/Grove rail off to save power
 
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -371,7 +375,7 @@ bool connectWiFi(bool showFailure = true);
 // chip and reruns setup() from scratch, so no RAM state (screen, answer,
 // page position) survives -- the device always boots back to the home
 // screen after sleep.
-void enterSleep()
+void deepSleepNow()
 {
   if (M5.getBoard() != m5::board_t::board_M5StickS3)
   {
@@ -404,6 +408,62 @@ void enterSleep()
 
   esp_deep_sleep_start();
   // Never reached: deep sleep resets the chip.
+}
+
+// While USB power is connected the stick is charging, and the power chip
+// charges reliably only while the ESP32 is awake. So instead of deep sleep
+// it turns the screen off and idles until A or B is pressed. On battery (or
+// if the cable is pulled out) it falls back to real deep sleep.
+bool usbPowered()
+{
+  return M5.Power.getVBUSVoltage() > 4000; // mV
+}
+
+void dockSleep()
+{
+  showStatus("Charging...\nTap A to wake");
+  delay(1000);
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  M5.Mic.end();
+  M5.Speaker.end();
+  M5.Display.sleep();
+  M5.Display.waitDisplay();
+  setCpuFrequencyMhz(80);
+
+  unsigned long lastCheck = millis();
+  while (true)
+  {
+    M5.update();
+    if (M5.BtnA.wasPressed() || M5.BtnB.wasPressed())
+      break;
+
+    if (millis() - lastCheck >= 2000)
+    {
+      lastCheck = millis();
+      if (!usbPowered())
+      {
+        setCpuFrequencyMhz(240);
+        deepSleepNow(); // unplugged: save the battery
+      }
+    }
+    delay(30);
+  }
+
+  setCpuFrequencyMhz(240);
+  M5.Display.wakeup();
+  resetButtonState();
+  connectWiFi(false);
+  showHome();
+}
+
+void enterSleep()
+{
+  if (usbPowered())
+    dockSleep();
+  else
+    deepSleepNow();
 }
 
 // ---------- Wi-Fi ----------
@@ -1071,6 +1131,7 @@ void setup()
 {
   auto cfg = M5.config();
   cfg.internal_mic = true;
+  cfg.internal_spk = false; // speaker amp interferes with IR reception
 
   M5.begin(cfg);
   Serial.begin(115200);
@@ -1124,6 +1185,8 @@ void bShortAction(bool leaveAtEnd)
       showHome();
       return;
     }
+    if (pageDepth < 64)
+      pageStack[pageDepth++] = pageStart;
     pageStart = nextPageStart < screenText.length() ? nextPageStart : 0;
     showPage();
   }
@@ -1134,10 +1197,15 @@ void bShortAction(bool leaveAtEnd)
 //   tap = next item, hold = select, shake = back.
 
 constexpr size_t DEV_COUNT = 4;
-const char *const DEV_NAMES[DEV_COUNT] = {"TV", "AC", "Audio/Projector", "Other"};
-constexpr size_t MAX_BTN = 10;
+const char *const DEV_NAMES[DEV_COUNT] = {"Sony TV", "AC (learn)", "Audio/Projector", "Other"};
+constexpr size_t MAX_BTN = 12;
 const char *const BTN_NAMES[] = {"Power", "Vol+", "Vol-", "Mute", "Ch+", "Ch-",
                                  "Input", "OK", "Up", "Down"};
+// Suggested order for an AC: each press sends the whole state, so learn one
+// button per state you use.
+const char *const AC_BTN_NAMES[] = {"Off",   "On 24C", "On 22C", "On 26C",
+                                    "Temp+", "Temp-",  "Fan",    "Swing",
+                                    "Sleep", "Turbo"};
 
 struct IrButton
 {
@@ -1147,29 +1215,44 @@ struct IrButton
 IrButton irButtons[DEV_COUNT][MAX_BTN];
 bool irFsReady = false;
 
-// Common TV codes (published NEC-family and Sony values). They cover many
-// but not all sets; anything else can be learned.
+// Sony TV (SIRC, device address 1, 12-bit). The value is the 7-bit command
+// then the 5-bit address, each sent LSB first, shown here as the MSB-first
+// literal used with irBuildSony().
+constexpr uint32_t sonyCode(uint32_t c, uint32_t a = 1)
+{
+  return ((c & 1) << 11) | ((c & 2) << 9) | ((c & 4) << 7) |
+         ((c & 8) << 5) | ((c & 16) << 3) | ((c & 32) << 1) |
+         ((c & 64) >> 1) |
+         ((a & 1) << 4) | ((a & 2) << 2) | (a & 4) |
+         ((a & 8) >> 2) | ((a & 16) >> 4);
+}
+
 struct BuiltinCode
 {
   const char *label;
-  uint8_t kind; // 0 = Samsung NEC, 1 = LG NEC, 2 = Sony 12-bit
   uint32_t value;
 };
-const BuiltinCode BUILTIN[] = {
-    {"Samsung Power", 0, 0xE0E040BF}, {"Samsung Vol+", 0, 0xE0E0E01F},
-    {"Samsung Vol-", 0, 0xE0E0D02F},  {"Samsung Mute", 0, 0xE0E0F00F},
-    {"LG Power", 1, 0x20DF10EF},      {"LG Vol+", 1, 0x20DF40BF},
-    {"LG Vol-", 1, 0x20DFC03F},       {"LG Mute", 1, 0x20DF906F},
-    {"Sony Power", 2, 0xA90},         {"Sony Vol+", 2, 0x490},
-    {"Sony Vol-", 2, 0xC90},          {"Sony Mute", 2, 0x290},
+// First SONY_MAIN_COUNT entries show in the TV list; the rest are under
+// "Numbers >".
+const BuiltinCode SONY[] = {
+    {"Power", sonyCode(21)}, {"Vol+", sonyCode(18)}, {"Vol-", sonyCode(19)},
+    {"Mute", sonyCode(20)},  {"Ch+", sonyCode(16)},  {"Ch-", sonyCode(17)},
+    {"Input", sonyCode(37)}, {"Up", sonyCode(116)},  {"Down", sonyCode(117)},
+    {"Left", sonyCode(52)},  {"Right", sonyCode(51)}, {"OK", sonyCode(101)},
+    {"Home", sonyCode(96)},
+    {"1", sonyCode(0)},      {"2", sonyCode(1)},     {"3", sonyCode(2)},
+    {"4", sonyCode(3)},      {"5", sonyCode(4)},     {"6", sonyCode(5)},
+    {"7", sonyCode(6)},      {"8", sonyCode(7)},     {"9", sonyCode(8)},
+    {"0", sonyCode(9)},
 };
-constexpr size_t BUILTIN_COUNT = sizeof(BUILTIN) / sizeof(BUILTIN[0]);
+constexpr size_t SONY_MAIN_COUNT = 13;
+constexpr size_t SONY_COUNT = sizeof(SONY) / sizeof(SONY[0]);
 
 enum class RLevel
 {
   Devices,
   Buttons,
-  Builtin
+  Numbers
 };
 enum class RKind
 {
@@ -1177,8 +1260,7 @@ enum class RKind
   Exit,
   Saved,
   Builtin,
-  BuiltinMenu,
-  TryAll,
+  NumbersMenu,
   Learn,
   DeleteMode,
   Back
@@ -1278,16 +1360,9 @@ bool irSendSaved(int dev, int slot)
 
 bool irSendBuiltin(const BuiltinCode &c)
 {
-  uint16_t t[80];
-  size_t n;
-  if (c.kind == 0)
-    n = irBuildNec(t, 80, c.value, 4500, 4500);
-  else if (c.kind == 1)
-    n = irBuildNec(t, 80, c.value, 9000, 4500);
-  else
-    n = irBuildSony(t, 80, c.value, 12);
-
-  return irSend(t, n, c.kind == 2 ? 3 : 1, c.kind == 2 ? 25 : 40);
+  uint16_t t[48];
+  const size_t n = irBuildSony(t, 48, c.value, 12);
+  return irSend(t, n, 3, 20); // Sony TVs expect the frame sent three times
 }
 
 void remoteBuildItems()
@@ -1307,26 +1382,25 @@ void remoteBuildItems()
   }
   else if (rLevel == RLevel::Buttons)
   {
+    if (rDev == 0 && !rDelete)
+    {
+      for (size_t i = 0; i < SONY_MAIN_COUNT; ++i)
+        add(RKind::Builtin, i, SONY[i].label);
+      add(RKind::NumbersMenu, 0, "Numbers >");
+    }
     for (size_t b = 0; b < MAX_BTN; ++b)
       if (irButtons[rDev][b].used)
         add(RKind::Saved, b,
             String(rDelete ? "x " : "") + irButtons[rDev][b].name);
     if (!rDelete)
-    {
-      if (rDev == 0)
-      {
-        add(RKind::TryAll, 0, "Try all TV power");
-        add(RKind::BuiltinMenu, 0, "Built-in codes >");
-      }
       add(RKind::Learn, 0, "+ Learn button");
-    }
     add(RKind::DeleteMode, 0, rDelete ? "Done deleting" : "- Delete button");
     add(RKind::Back, 0, "< Back");
   }
   else
   {
-    for (size_t i = 0; i < BUILTIN_COUNT; ++i)
-      add(RKind::Builtin, i, BUILTIN[i].label);
+    for (size_t i = SONY_MAIN_COUNT; i < SONY_COUNT; ++i)
+      add(RKind::Builtin, i, SONY[i].label);
     add(RKind::Back, 0, "< Back");
   }
 
@@ -1349,8 +1423,8 @@ void remoteDraw()
     title = rToast;
   else if (rLevel == RLevel::Devices)
     title = "Tap:next Hold:go";
-  else if (rLevel == RLevel::Builtin)
-    title = "TV built-in";
+  else if (rLevel == RLevel::Numbers)
+    title = "Sony TV numbers";
   else
     title = String(DEV_NAMES[rDev]) + (rDelete ? " DELETE" : "");
 
@@ -1384,6 +1458,11 @@ void remoteToast(const String &text)
 
 void openRemote()
 {
+  // The IR LED and IR receiver are powered from the EXT_5V rail, which
+  // M5Unified leaves off by default.
+  M5.Power.setExtOutput(true, m5::ext_none);
+  delay(50);
+  Serial.printf("EXT_5V output enabled: %d\n", M5.Power.getExtOutput());
   irLoadIndex();
   rLevel = RLevel::Devices;
   rSel = 0;
@@ -1414,17 +1493,21 @@ void remoteLearn()
   }
 
   // First default name not already used on this device.
+  const char *const *names = rDev == 1 ? AC_BTN_NAMES : BTN_NAMES;
+  const size_t nameCount = rDev == 1
+                               ? sizeof(AC_BTN_NAMES) / sizeof(AC_BTN_NAMES[0])
+                               : sizeof(BTN_NAMES) / sizeof(BTN_NAMES[0]);
   String name;
-  for (size_t i = 0; i < sizeof(BTN_NAMES) / sizeof(BTN_NAMES[0]); ++i)
+  for (size_t i = 0; i < nameCount; ++i)
   {
     bool taken = false;
     for (size_t b = 0; b < MAX_BTN; ++b)
       if (irButtons[rDev][b].used &&
-          strcmp(irButtons[rDev][b].name, BTN_NAMES[i]) == 0)
+          strcmp(irButtons[rDev][b].name, names[i]) == 0)
         taken = true;
     if (!taken)
     {
-      name = BTN_NAMES[i];
+      name = names[i];
       break;
     }
   }
@@ -1454,6 +1537,8 @@ void remoteLearn()
     irLoadIndex();
     Serial.printf("Learned %s: %u timings\n", name.c_str(),
                   static_cast<unsigned>(n));
+    for (size_t i = 0; i < n; ++i)
+      Serial.printf("%u%s", t[i], i + 1 < n ? "," : "\n");
     remoteToast(String("Learned ") + name);
   }
   free(t);
@@ -1487,21 +1572,12 @@ void remoteSelect()
                                               : "Send failed");
     break;
   case RKind::Builtin:
-    remoteToast(irSendBuiltin(BUILTIN[item.arg]) ? "Sent " + item.label
-                                                 : "Send failed");
+    remoteToast(irSendBuiltin(SONY[item.arg]) ? "Sent " + item.label
+                                              : "Send failed");
     break;
-  case RKind::BuiltinMenu:
-    rLevel = RLevel::Builtin;
+  case RKind::NumbersMenu:
+    rLevel = RLevel::Numbers;
     rSel = 0;
-    break;
-  case RKind::TryAll:
-    for (size_t i = 0; i < BUILTIN_COUNT; ++i)
-      if (strstr(BUILTIN[i].label, "Power"))
-      {
-        irSendBuiltin(BUILTIN[i]);
-        delay(400);
-      }
-    remoteToast("Sent all power");
     break;
   case RKind::Learn:
     remoteLearn();
@@ -1511,7 +1587,7 @@ void remoteSelect()
     rSel = 0;
     break;
   case RKind::Back:
-    rLevel = rLevel == RLevel::Builtin ? RLevel::Buttons : RLevel::Devices;
+    rLevel = rLevel == RLevel::Numbers ? RLevel::Buttons : RLevel::Devices;
     rSel = 0;
     rDelete = false;
     break;
@@ -1533,10 +1609,45 @@ void remoteBack()
     showHome();
     return;
   }
-  rLevel = rLevel == RLevel::Builtin ? RLevel::Buttons : RLevel::Devices;
+  rLevel = rLevel == RLevel::Numbers ? RLevel::Buttons : RLevel::Devices;
   rSel = 0;
   rDelete = false;
   remoteDraw();
+}
+
+// Button B (optional extra control): tap = previous / shortcut.
+//   Home -> IR remote, answer -> previous page (then Home),
+//   Battery -> Home, remote menu -> previous item.
+// Hold 1 s = Home, hold 3 s = sleep.
+void bShortB()
+{
+  switch (currentScreen)
+  {
+  case Screen::Home:
+    openRemote();
+    break;
+  case Screen::Battery:
+    showHome();
+    break;
+  case Screen::Text:
+    if (pageDepth > 0)
+    {
+      pageStart = pageStack[--pageDepth];
+      showPage();
+    }
+    else
+    {
+      showHome();
+    }
+    break;
+  case Screen::Remote:
+    remoteBuildItems();
+    rSel = (rSel + rCount - 1) % rCount;
+    remoteDraw();
+    break;
+  case Screen::Status:
+    break;
+  }
 }
 
 // ---------- Main loop ----------
@@ -1639,8 +1750,8 @@ void loop()
     return;
   }
 
-  // B: short press depends on the current screen.
-  // Hold for one second returns home.
+  // B (optional): tap = previous/shortcut (see bShortB), hold 1 s = home,
+  // hold 3 s = sleep.
   if (waitForBRelease)
   {
     if (!M5.BtnB.isPressed())
@@ -1671,7 +1782,10 @@ void loop()
       }
       sleepPending = false;
       if (!bHoldHandled)
-        bShortAction(false);
+      {
+        bShortB();
+        lastActivity = millis();
+      }
 
       bHoldHandled = false;
     }

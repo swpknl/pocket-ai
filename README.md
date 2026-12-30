@@ -30,6 +30,11 @@ output.
 | Double-tap A | Switch chat model (saved across sleep) |
 | Shake on an answer | Ask the last question again (retry) |
 | Shake while recording | Cancel the recording |
+| Triple-tap A | Open the IR remote menu |
+
+Button B is optional: tap = previous (previous answer page, previous remote
+menu item), on Home it opens the IR remote, on Battery it returns Home;
+hold 1 s = Home; hold 3 s = sleep.
 
 Chat models: Haiku 5.5, GPT-6 Luna, Grok 4.7, DeepSeek Flash, GLM Flash. If
 the chosen model is rate-limited or unavailable, the next one is tried.
@@ -44,6 +49,30 @@ the chosen model is rate-limited or unavailable, the next one is tried.
 - **Battery** - battery level and charging status, refreshed every 2 seconds.
 
 The device deep-sleeps after 2 idle minutes; press A to wake it.
+
+## IR remote
+
+Triple-tap A on Home (or tap B) opens the remote menu: tap A = next item,
+hold A = select, shake (or hold B) = back; tap B = previous item.
+
+- **Sony TV** - built-in SIRC codes: Power, Vol+/-, Mute, Ch+/-, Input,
+  arrows, OK, Home and 0-9. Verified working on a real Sony TV.
+- **AC (learn)**, **Audio/Projector**, **Other** - learning only: pick
+  `+ Learn button`, then press the button on your real remote from about
+  15 cm away. Signals are stored in flash (LittleFS) and survive sleep.
+- The IR LED (GPIO46) and receiver (GPIO42) run from the board's EXT_5V rail,
+  which the remote menu switches on; the receiver pin needs the internal
+  pull-up (enabled during learning).
+
+**Known limitation:** learning from a Blue Star window AC remote (model
+K214LXM020K2806041, AC 3W12LA/2020) captured a signal, but replaying it
+(raw, or tidied) did not make the AC react. The Coolix protocol and the
+IRremoteESP8266 "Bluestar Heavy" sample frame were also tried without
+success. Remotes with simple protocols (such as Sony) learn fine. A proper
+38 kHz receiver on the Grove port might capture the AC remote better.
+
+While USB power is connected, sleep keeps the ESP32 awake with the screen off
+(the power chip charged reliably only while awake); on battery it deep-sleeps.
 
 ## Hardware
 

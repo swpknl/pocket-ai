@@ -95,6 +95,7 @@ size_t irLearn(uint16_t *out, size_t capacity, uint32_t timeoutMs,
 
   if (rmt_config(&c) != ESP_OK)
     return 0;
+  gpio_set_pull_mode(IR_RX_PIN, GPIO_PULLUP_ONLY);
   if (rmt_driver_install(RX_CH, 4096, 0) != ESP_OK)
     return 0;
 
@@ -108,7 +109,10 @@ size_t irLearn(uint16_t *out, size_t capacity, uint32_t timeoutMs,
   while (rb && millis() < deadline)
   {
     if (cancel && cancel())
+    {
+      Serial.println("IR learn: cancelled (shake or A press)");
       break;
+    }
 
     size_t size = 0;
     rmt_item32_t *items = static_cast<rmt_item32_t *>(
@@ -126,12 +130,17 @@ size_t irLearn(uint16_t *out, size_t capacity, uint32_t timeoutMs,
         break;
     }
     vRingbufferReturnItem(rb, items);
+    Serial.printf("IR learn: chunk of %u items -> %u timings\n",
+                  static_cast<unsigned>(itemCount),
+                  static_cast<unsigned>(n));
 
     if (n >= 6) // anything shorter is noise
       break;
     n = 0;
   }
 
+  if (n == 0 && millis() >= deadline)
+    Serial.println("IR learn: timed out, nothing received");
   rmt_rx_stop(RX_CH);
   rmt_driver_uninstall(RX_CH);
   return n;
