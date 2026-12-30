@@ -1,8 +1,8 @@
 # Pocket AI
 
 A voice-driven AI assistant for the M5Stack StickS3. Hold a button, ask a
-question out loud, and get a spoken question transcribed and answered by an
-LLM, shown on the built-in screen.
+question out loud, and the spoken question is transcribed and answered by an
+LLM, shown on the built-in screen. It also works as a small infrared remote.
 
 ## How it works
 
@@ -46,9 +46,9 @@ the chosen model is rate-limited or unavailable, the next one is tried.
   to idle sleep.
 - **Answer** - shown after a question is answered. Within 15 seconds of idle
   sleep a "Sleep in Ns" bar appears at the bottom.
-- **Battery** - battery level and charging status, refreshed every 2 seconds.
-
-The device deep-sleeps after 2 idle minutes; press A to wake it.
+- **Battery** - battery level, charging status, battery voltage and the
+  voltage seen on the USB input (useful for diagnosing charging problems),
+  refreshed every 2 seconds.
 
 ## IR remote
 
@@ -76,7 +76,8 @@ While USB power is connected, sleep keeps the ESP32 awake with the screen off
 
 ## Hardware
 
-- M5Stack StickS3 (ESP32-S3, built-in mic and display)
+- M5Stack StickS3 (ESP32-S3) using its built-in microphone, display, motion
+  sensor (shake gestures), battery and infrared LED/receiver.
 
 ## Setup
 
@@ -84,7 +85,8 @@ While USB power is connected, sleep keeps the ESP32 awake with the screen off
    VSCode](https://platformio.org/install/ide?install=vscode) or the
    [PlatformIO Core CLI](https://platformio.org/install/cli).
 2. Copy `include/secrets.h.example` to `include/secrets.h` and fill in your
-   Wi-Fi credentials and OpenCode Go API key.
+   Wi-Fi credentials, your OpenCode Go API key (chat) and your OpenRouter
+   API key (speech-to-text).
    This file is gitignored and should never be committed.
 3. Build and upload (PlatformIO auto-detects the device's serial port on
    both Windows and macOS):
@@ -111,27 +113,31 @@ While USB power is connected, sleep keeps the ESP32 awake with the screen off
 - Audio is buffered in PSRAM as 16-bit mono PCM at 16 kHz.
 
 
-## Sleep mode
+## Sleep and charging
 
-- After two minutes without button or serial input, the stick enters deep sleep.
-- Hold **B for three seconds**, then release, to sleep manually. The existing
-  one-second hold still returns home.
-- Press **A** to wake. This resets the chip: the stick reruns startup, so wake
-  takes a few seconds and always lands on the home screen (no answer or page
-  is retained across sleep).
-- The display, Wi-Fi, microphone and speaker are stopped before sleeping, and
-  power draw during sleep is far lower than a suspend/resume ("light") sleep
-  would give, at the cost of losing in-memory state on wake.
+- After two minutes without button or serial input the stick sleeps. A
+  countdown shows on the home screen, and a "Sleep in Ns" bar appears on the
+  other screens for the last 15 seconds.
+- Hold **B for three seconds**, then release, to sleep manually (the
+  one-second hold still returns home).
+- **On battery** it enters deep sleep. Press **A** to wake: this resets the
+  chip, so wake takes a few seconds and always lands on the home screen (no
+  answer or page is retained). The display, Wi-Fi, microphone and speaker are
+  stopped first, and draw is far lower than a "light" sleep.
+- **While USB power is connected** it does not deep-sleep: the screen turns
+  off and the ESP32 stays awake, because the power chip only charged reliably
+  while awake. Press A or B to wake instantly; if the cable is unplugged it
+  switches to deep sleep.
+- Battery charging is enabled explicitly at startup. The home screen shows
+  the level in red below 20% when not charging.
 - Recording and network requests finish before the idle timer starts again.
-  An unfinished Serial Monitor question prevents automatic sleep.
-- USB serial is unavailable during sleep; use A to wake and reconnect the
-  monitor if needed.
+  An unfinished Serial Monitor question prevents automatic sleep. USB serial
+  is unavailable during deep sleep.
 - Change `IDLE_SLEEP_MS` in `src/main.cpp` to adjust the idle timeout.
 
-Hardware validation after uploading: check manual sleep, idle sleep, and A
-wake (confirm it boots to home without an accidental recording starting).
-Repeat on battery and USB power.
-
+Hardware validation after uploading: check manual sleep, idle sleep and wake
+on both battery and USB power, and confirm it does not start an accidental
+recording on wake.
 
 ## Chat model
 
