@@ -1,8 +1,8 @@
 # Pocket AI
 
 A voice-driven AI assistant for the M5Stack StickS3. Hold a button, ask a
-question out loud, and get a spoken question transcribed and answered by an
-LLM, shown on the built-in screen.
+question out loud, and the spoken question is transcribed and answered by an
+LLM, shown on the built-in screen. It also works as a small infrared remote.
 
 ## How it works
 
@@ -30,6 +30,11 @@ output.
 | Double-tap A | Switch chat model (saved across sleep) |
 | Shake on an answer | Ask the last question again (retry) |
 | Shake while recording | Cancel the recording |
+| Triple-tap A | Open the IR remote menu |
+
+Button B is optional: tap = previous (previous answer page, previous remote
+menu item), on Home it opens the IR remote, on Battery it returns Home;
+hold 1 s = Home; hold 3 s = sleep.
 
 Chat models: Haiku 5.5, GPT-6 Luna, Grok 4.7, DeepSeek Flash, GLM Flash. If
 the chosen model is rate-limited or unavailable, the next one is tried.
@@ -41,13 +46,38 @@ the chosen model is rate-limited or unavailable, the next one is tried.
   to idle sleep.
 - **Answer** - shown after a question is answered. Within 15 seconds of idle
   sleep a "Sleep in Ns" bar appears at the bottom.
-- **Battery** - battery level and charging status, refreshed every 2 seconds.
+- **Battery** - battery level, charging status, battery voltage and the
+  voltage seen on the USB input (useful for diagnosing charging problems),
+  refreshed every 2 seconds.
 
-The device deep-sleeps after 2 idle minutes; press A to wake it.
+## IR remote
+
+Triple-tap A on Home (or tap B) opens the remote menu: tap A = next item,
+hold A = select, shake (or hold B) = back; tap B = previous item.
+
+- **Sony TV** - built-in SIRC codes: Power, Vol+/-, Mute, Ch+/-, Input,
+  arrows, OK, Home and 0-9. Verified working on a real Sony TV.
+- **AC (learn)**, **Audio/Projector**, **Other** - learning only: pick
+  `+ Learn button`, then press the button on your real remote from about
+  15 cm away. Signals are stored in flash (LittleFS) and survive sleep.
+- The IR LED (GPIO46) and receiver (GPIO42) run from the board's EXT_5V rail,
+  which the remote menu switches on; the receiver pin needs the internal
+  pull-up (enabled during learning).
+
+**Known limitation:** learning from a Blue Star window AC remote (model
+K214LXM020K2806041, AC 3W12LA/2020) captured a signal, but replaying it
+(raw, or tidied) did not make the AC react. The Coolix protocol and the
+IRremoteESP8266 "Bluestar Heavy" sample frame were also tried without
+success. Remotes with simple protocols (such as Sony) learn fine. A proper
+38 kHz receiver on the Grove port might capture the AC remote better.
+
+While USB power is connected, sleep keeps the ESP32 awake with the screen off
+(the power chip charged reliably only while awake); on battery it deep-sleeps.
 
 ## Hardware
 
-- M5Stack StickS3 (ESP32-S3, built-in mic and display)
+- M5Stack StickS3 (ESP32-S3) using its built-in microphone, display, motion
+  sensor (shake gestures), battery and infrared LED/receiver.
 
 ## Setup
 
@@ -55,7 +85,8 @@ The device deep-sleeps after 2 idle minutes; press A to wake it.
    VSCode](https://platformio.org/install/ide?install=vscode) or the
    [PlatformIO Core CLI](https://platformio.org/install/cli).
 2. Copy `include/secrets.h.example` to `include/secrets.h` and fill in your
-   Wi-Fi credentials and OpenCode Go API key.
+   Wi-Fi credentials, your OpenCode Go API key (chat) and your OpenRouter
+   API key (speech-to-text).
    This file is gitignored and should never be committed.
 3. Build and upload (PlatformIO auto-detects the device's serial port on
    both Windows and macOS):
@@ -82,27 +113,31 @@ The device deep-sleeps after 2 idle minutes; press A to wake it.
 - Audio is buffered in PSRAM as 16-bit mono PCM at 16 kHz.
 
 
-## Sleep mode
+## Sleep and charging
 
-- After two minutes without button or serial input, the stick enters deep sleep.
-- Hold **B for three seconds**, then release, to sleep manually. The existing
-  one-second hold still returns home.
-- Press **A** to wake. This resets the chip: the stick reruns startup, so wake
-  takes a few seconds and always lands on the home screen (no answer or page
-  is retained across sleep).
-- The display, Wi-Fi, microphone and speaker are stopped before sleeping, and
-  power draw during sleep is far lower than a suspend/resume ("light") sleep
-  would give, at the cost of losing in-memory state on wake.
+- After two minutes without button or serial input the stick sleeps. A
+  countdown shows on the home screen, and a "Sleep in Ns" bar appears on the
+  other screens for the last 15 seconds.
+- Hold **B for three seconds**, then release, to sleep manually (the
+  one-second hold still returns home).
+- **On battery** it enters deep sleep. Press **A** to wake: this resets the
+  chip, so wake takes a few seconds and always lands on the home screen (no
+  answer or page is retained). The display, Wi-Fi, microphone and speaker are
+  stopped first, and draw is far lower than a "light" sleep.
+- **While USB power is connected** it does not deep-sleep: the screen turns
+  off and the ESP32 stays awake, because the power chip only charged reliably
+  while awake. Press A or B to wake instantly; if the cable is unplugged it
+  switches to deep sleep.
+- Battery charging is enabled explicitly at startup. The home screen shows
+  the level in red below 20% when not charging.
 - Recording and network requests finish before the idle timer starts again.
-  An unfinished Serial Monitor question prevents automatic sleep.
-- USB serial is unavailable during sleep; use A to wake and reconnect the
-  monitor if needed.
+  An unfinished Serial Monitor question prevents automatic sleep. USB serial
+  is unavailable during deep sleep.
 - Change `IDLE_SLEEP_MS` in `src/main.cpp` to adjust the idle timeout.
 
-Hardware validation after uploading: check manual sleep, idle sleep, and A
-wake (confirm it boots to home without an accidental recording starting).
-Repeat on battery and USB power.
-
+Hardware validation after uploading: check manual sleep, idle sleep and wake
+on both battery and USB power, and confirm it does not start an accidental
+recording on wake.
 
 ## Chat model
 
