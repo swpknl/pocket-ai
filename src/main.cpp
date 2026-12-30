@@ -321,10 +321,14 @@ void showBatteryPage()
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   M5.Display.println(
       charging ? "Charging" : "Not charging");
+  // Diagnostics: battery voltage and the voltage seen on the USB input.
+  M5.Display.printf(
+      "%.2fV USB %.1fV\n",
+      M5.Power.getBatteryVoltage() / 1000.0f,
+      M5.Power.getVBUSVoltage() / 1000.0f);
   if (batteryLow())
     M5.Display.println("LOW - please charge");
 
-  M5.Display.println();
   M5.Display.println("Tap A: home");
   M5.Display.println("Hold A: ask");
 }
@@ -1064,6 +1068,9 @@ void setup()
 
   M5.begin(cfg);
   Serial.begin(115200);
+
+  // The StickS3 power chip's battery charging must be enabled explicitly.
+  M5.Power.setBatteryCharge(true);
 
   M5.Display.setRotation(1);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
