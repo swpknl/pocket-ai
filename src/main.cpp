@@ -7,6 +7,8 @@
 #include <esp_heap_caps.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
+#include <Preferences.h>
+#include <mbedtls/base64.h>
 
 #include "secrets.h"
 
@@ -15,28 +17,35 @@
 // WIFI_PASSWORD
 // WIFI_SSID_FALLBACK (optional; leave "" to skip)
 // WIFI_PASSWORD_FALLBACK
-// OPENROUTER_API_KEY
+// OPENCODE_API_KEY (OpenCode Go key, chat)
+// OPENROUTER_API_KEY (speech-to-text)
 
-const char *CHAT_URL =
-    "https://openrouter.ai/api/v1/chat/completions";
-
-// OpenCode Go (subscription) is tried first when OPENCODE_API_KEY is set.
-const char *OPENCODE_CHAT_URL =
+// Everything (chat and speech-to-text) goes through OpenCode Go.
+const char *OPENCODE_URL =
     "https://opencode.ai/inference/go/openai/v1/chat/completions";
-const char *OPENCODE_CHAT_MODEL = "grok-4.7";
 
+// Chat models, cycled by double-tapping A. The first is the default; the
+// next one in the list is the fallback if a model is rate-limited.
+struct ModelOption
+{
+  const char *id;
+  const char *label;
+};
+
+const ModelOption MODELS[] = {
+    {"claude-haiku-5-5", "Haiku 5.5"},
+    {"gpt-6-luna", "GPT-6 Luna"},
+    {"grok-4.7", "Grok 4.7"},
+    {"deepseek-v4.1-flash", "DeepSeek Flash"},
+    {"glm-5.3-flash", "GLM Flash"},
+};
+constexpr size_t MODEL_COUNT = sizeof(MODELS) / sizeof(MODELS[0]);
+
+// Speech-to-text stays on OpenRouter: OpenCode Go has no transcription
+// endpoint. TRANSCRIBE_MODEL is free; the fallback is the cheapest paid one
+// ($0.0000033/s of audio), retried once if the primary is rate-limited.
 const char *TRANSCRIBE_URL =
     "https://openrouter.ai/api/v1/audio/transcriptions";
-
-// Pin chat models so the free router cannot select a safety classifier.
-// CHAT_MODEL_FALLBACK is retried once if the primary is rate-limited or
-// unavailable (OpenRouter's free tier deprecates/limits models often).
-const char *CHAT_MODEL = "nvidia/nemotron-3.5-super-vl:free";
-const char *CHAT_MODEL_FALLBACK = "meta/muse-ember-1.1:free";
-
-// TRANSCRIBE_MODEL is a free OpenRouter transcription model;
-// TRANSCRIBE_MODEL_FALLBACK is the cheapest paid one ($0.0000033/s of audio),
-// retried once if the primary is rate-limited or unavailable.
 const char *TRANSCRIBE_MODEL = "fish-audio/transcribe-2-pro:free";
 const char *TRANSCRIBE_MODEL_FALLBACK = "openai/whisper-large-v3-turbo";
 
@@ -72,7 +81,32 @@ bool bHoldHandled = false;
 bool sleepPending = false;
 unsigned long lastActivity = 0;
 constexpr unsigned long A_HOLD_MS = 350;
+constexpr unsigned long TAP_WINDOW_MS = 300;
+constexpr int LOW_BATTERY_PCT = 20;
+constexpr unsigned long SLEEP_WARN_MS = 15000;
+constexpr float SHAKE_G = 2.5f;
+constexpr unsigned long HISTORY_TTL_MS = 5UL * 60UL * 1000UL;
 void bShortAction(bool leaveAtEnd);
+
+Preferences prefs;
+size_t modelIndex = 0;
+int tapCount = 0;
+unsigned long lastTapAt = 0;
+unsigned long lastShake = 0;
+unsigned long lastHomeDraw = 0;
+
+// Follow-up questions: the last few exchanges are sent along with each new
+// question, and forgotten after HISTORY_TTL_MS of silence or a reboot.
+struct Exchange
+{
+  String question;
+  String answer;
+};
+constexpr size_t HISTORY_MAX = 3;
+Exchange history[HISTORY_MAX];
+size_t historyCount = 0;
+unsigned long lastAnswerAt = 0;
+String lastQuestion;
 
 unsigned long lastBatteryRefresh = 0;
 
@@ -157,6 +191,61 @@ void showMessage(const String &text)
   Serial.println(text);
 }
 
+bool batteryLow()
+{
+  const int level = M5.Power.getBatteryLevel();
+  return level >= 0 && level <= LOW_BATTERY_PCT && !M5.Power.isCharging();
+}
+
+long idleRemainingMs()
+{
+  const unsigned long idle = millis() - lastActivity;
+  return idle >= IDLE_SLEEP_MS
+             ? 0
+             : static_cast<long>(IDLE_SLEEP_MS - idle);
+}
+
+// Parts of the home screen that change while it is shown: battery level,
+// sleep countdown, low-battery warning. Each is padded so it overwrites.
+void drawHomeDynamic()
+{
+  const int level = M5.Power.getBatteryLevel();
+  const bool low = batteryLow();
+  char buf[24];
+
+  M5.Display.setTextSize(2);
+
+  M5.Display.setCursor(M5.Display.width() - 5 * 12, 0);
+  M5.Display.setTextColor(low ? TFT_RED : TFT_GREEN, TFT_BLACK);
+  if (level >= 0)
+    snprintf(buf, sizeof(buf), "%3d%%%c", level,
+             M5.Power.isCharging() ? '+' : ' ');
+  else
+    snprintf(buf, sizeof(buf), "  --%% ");
+  M5.Display.print(buf);
+
+  const long secs = (idleRemainingMs() + 999) / 1000;
+  M5.Display.setCursor(0, 5 * 16);
+  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  snprintf(buf, sizeof(buf), "Sleep in %ld:%02ld", secs / 60, secs % 60);
+  M5.Display.printf("%-19s", buf);
+
+  M5.Display.setCursor(0, 6 * 16);
+  if (low)
+  {
+    M5.Display.setTextColor(TFT_WHITE, TFT_RED);
+    M5.Display.printf("%-19s", "LOW BATTERY! Charge");
+  }
+  else
+  {
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+    M5.Display.printf("%-19s", "");
+  }
+
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  lastHomeDraw = millis();
+}
+
 void showHome()
 {
   currentScreen = Screen::Home;
@@ -164,23 +253,42 @@ void showHome()
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   M5.Display.setTextSize(2);
-  M5.Display.setCursor(0, 0);
 
-  M5.Display.println("Pocket AI");
-  M5.Display.println("Hold A: speak");
-  M5.Display.println("Release A: send");
-  M5.Display.printf(
-      "Max: %u seconds\n",
-      static_cast<unsigned>(MAX_RECORD_SECONDS));
-  M5.Display.println("Tap A: battery");
-  M5.Display.println(
+  M5.Display.setCursor(0, 0);
+  M5.Display.print("Pocket AI");
+  M5.Display.setCursor(0, 1 * 16);
+  M5.Display.print("Hold A: speak");
+  M5.Display.setCursor(0, 2 * 16);
+  M5.Display.print("Tap A: battery");
+  M5.Display.setCursor(0, 3 * 16);
+  M5.Display.printf("2xA: %s", MODELS[modelIndex].label);
+  M5.Display.setCursor(0, 4 * 16);
+  M5.Display.print(
       WiFi.status() == WL_CONNECTED
           ? "WiFi: connected"
           : "WiFi: offline");
 
+  drawHomeDynamic();
+
   Serial.println(
       "\nPocket AI ready. Hold A to speak, "
       "or type a question in Serial Monitor.");
+}
+
+// Shown on the answer and battery screens shortly before idle sleep.
+void drawSleepWarning()
+{
+  const long remaining = idleRemainingMs();
+  if (remaining > static_cast<long>(SLEEP_WARN_MS))
+    return;
+
+  char buf[24];
+  snprintf(buf, sizeof(buf), "Sleep in %lds-tap A", (remaining + 999) / 1000);
+  M5.Display.setTextSize(2);
+  M5.Display.setCursor(0, M5.Display.height() - 16);
+  M5.Display.setTextColor(TFT_BLACK, TFT_YELLOW);
+  M5.Display.printf("%-19s", buf);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 }
 
 void showBatteryPage()
@@ -201,6 +309,8 @@ void showBatteryPage()
 
   if (level >= 0)
   {
+    M5.Display.setTextColor(
+        batteryLow() ? TFT_RED : TFT_GREEN, TFT_BLACK);
     M5.Display.printf("Level: %d%%\n", level);
   }
   else
@@ -208,8 +318,11 @@ void showBatteryPage()
     M5.Display.println("Level: unknown");
   }
 
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   M5.Display.println(
       charging ? "Charging" : "Not charging");
+  if (batteryLow())
+    M5.Display.println("LOW - please charge");
 
   M5.Display.println();
   M5.Display.println("Tap A: home");
@@ -225,7 +338,21 @@ void resetButtonState()
   waitForBRelease = true;
   bHoldHandled = false;
   sleepPending = false;
+  tapCount = 0;
   lastActivity = millis();
+  lastShake = millis();
+}
+
+bool shakeDetected()
+{
+  float ax, ay, az;
+  if (!M5.Imu.getAccel(&ax, &ay, &az))
+    return false;
+  const float g = sqrtf(ax * ax + ay * ay + az * az);
+  if (g < SHAKE_G || millis() - lastShake < 1000)
+    return false;
+  lastShake = millis();
+  return true;
 }
 
 bool connectWiFi(bool showFailure = true);
@@ -252,6 +379,9 @@ void enterSleep()
     resetButtonState();
     return;
   }
+
+  showStatus("Sleeping...\nPress A to wake");
+  delay(1200);
 
   M5.Mic.end();
   M5.Speaker.end();
@@ -334,11 +464,20 @@ bool connectWiFi(bool showFailure)
 bool readyForRequest()
 {
   if (
+      strlen(OPENCODE_API_KEY) == 0 ||
+      String(OPENCODE_API_KEY) == "YOUR_OPENCODE_API_KEY")
+  {
+    showMessage(
+        "Set your OpenCode Go API key in secrets.h.");
+    return false;
+  }
+
+  if (
       strlen(OPENROUTER_API_KEY) == 0 ||
       String(OPENROUTER_API_KEY) == "YOUR_OPENROUTER_API_KEY")
   {
     showMessage(
-        "Set your OpenRouter API key in secrets.h.");
+        "Set your OpenRouter API key in secrets.h\n(speech-to-text).");
     return false;
   }
 
@@ -349,7 +488,8 @@ bool readyForRequest()
 
 bool isRetryableStatus(int status)
 {
-  return status == 429 || status == 404 || status == 503;
+  return status == 429 || status == 404 || status == 503 ||
+         status == 500 || status == 502;
 }
 
 bool postRequest(
@@ -359,8 +499,8 @@ bool postRequest(
     size_t bodyLength,
     JsonDocument &response,
     int *statusOut = nullptr,
-    const char *apiKey = OPENROUTER_API_KEY,
-    bool openCode = false)
+    const char *apiKey = OPENCODE_API_KEY,
+    bool openCode = true)
 {
   WiFiClientSecure tls;
 
@@ -371,7 +511,6 @@ bool postRequest(
 
   HTTPClient http;
 
-  // Preserve the settings that worked on your device.
   http.useHTTP10(true);
   http.setReuse(false);
   http.setConnectTimeout(15000);
@@ -417,15 +556,13 @@ bool postRequest(
     return false;
   }
 
-  const int expectedSize = http.getSize();
   String responseBody = http.getString();
 
   http.end();
 
   Serial.printf(
-      "\nHTTP: %d | Expected: %d | Received: %u\n",
+      "\nHTTP: %d | Received: %u\n",
       status,
-      expectedSize,
       static_cast<unsigned>(responseBody.length()));
 
   if (responseBody.isEmpty())
@@ -473,37 +610,27 @@ bool postRequest(
 
 void askQuestion(const String &question)
 {
+  lastQuestion = question;
+
   if (!readyForRequest())
     return;
 
   Serial.println("\nQuestion: " + question);
-  showStatus("Thinking...");
+  showStatus(String("Thinking...\n") + MODELS[modelIndex].label);
 
-  struct ChatTarget
-  {
-    const char *url;
-    const char *key;
-    const char *model;
-  };
-
-  const ChatTarget allTargets[] = {
-      {OPENCODE_CHAT_URL, OPENCODE_API_KEY, OPENCODE_CHAT_MODEL},
-      {CHAT_URL, OPENROUTER_API_KEY, CHAT_MODEL},
-      {CHAT_URL, OPENROUTER_API_KEY, CHAT_MODEL_FALLBACK},
-  };
-
-  // Skip OpenCode Go when no key is configured.
-  const size_t firstTarget = strlen(OPENCODE_API_KEY) == 0 ? 1 : 0;
-  constexpr size_t targetCount =
-      sizeof(allTargets) / sizeof(allTargets[0]);
+  if (historyCount > 0 && millis() - lastAnswerAt > HISTORY_TTL_MS)
+    historyCount = 0;
 
   JsonDocument response;
   bool ok = false;
   int status = 0;
 
-  for (size_t i = firstTarget; i < targetCount; ++i)
+  // Selected model first, then the next one in the list as a fallback.
+  for (size_t attempt = 0; attempt < 2; ++attempt)
   {
-    if (i > firstTarget)
+    const char *model = MODELS[(modelIndex + attempt) % MODEL_COUNT].id;
+
+    if (attempt > 0)
     {
       Serial.println("Retrying with fallback model...");
       showStatus("Retrying...");
@@ -514,7 +641,7 @@ void askQuestion(const String &question)
     {
       JsonDocument request;
 
-      request["model"] = allTargets[i].model;
+      request["model"] = model;
       request["stream"] = false;
       request["max_tokens"] = 1024;
 
@@ -527,7 +654,18 @@ void askQuestion(const String &question)
           "You are a helpful assistant on a tiny screen. "
           "Keep your final answer under 100 words. "
           "Use plain English and ASCII characters. "
-          "Do not use markdown or emoji.";
+          "Do not use markdown or emoji. "
+          "Earlier questions in this chat may be follow-ups.";
+
+      for (size_t h = 0; h < historyCount; ++h)
+      {
+        JsonObject q = messages.add<JsonObject>();
+        q["role"] = "user";
+        q["content"] = history[h].question;
+        JsonObject a = messages.add<JsonObject>();
+        a["role"] = "assistant";
+        a["content"] = history[h].answer;
+      }
 
       JsonObject user = messages.add<JsonObject>();
       user["role"] = "user";
@@ -539,15 +677,13 @@ void askQuestion(const String &question)
     response.clear();
 
     ok = postRequest(
-        allTargets[i].url,
+        OPENCODE_URL,
         "application/json",
         reinterpret_cast<uint8_t *>(
             const_cast<char *>(body.c_str())),
         body.length(),
         response,
-        &status,
-        allTargets[i].key,
-        allTargets[i].url == OPENCODE_CHAT_URL);
+        &status);
 
     if (ok || !isRetryableStatus(status))
       break;
@@ -586,9 +722,18 @@ void askQuestion(const String &question)
 
     showMessage(
         String("No answer text.\nFinish: ") + finish +
-        "\nSee Serial Monitor.");
+        "\nShake to retry.");
     return;
   }
+
+  if (historyCount == HISTORY_MAX)
+  {
+    for (size_t h = 1; h < HISTORY_MAX; ++h)
+      history[h - 1] = history[h];
+    --historyCount;
+  }
+  history[historyCount++] = {question, reply};
+  lastAnswerAt = millis();
 
   showMessage(
       "You asked:\n" + question +
@@ -702,7 +847,9 @@ String transcribe(uint8_t *wav, size_t wavLength)
         upload,
         total,
         response,
-        &status);
+        &status,
+        OPENROUTER_API_KEY,
+        false);
 
     heap_caps_free(upload);
 
@@ -798,10 +945,11 @@ void recordQuestion()
 
   size_t samples = 0;
   bool failed = false;
+  bool cancelled = false;
+  lastShake = millis(); // grace period so pressing A doesn't cancel
 
   showStatus(
-      String("Recording...\nRelease A\nto send.\nMax: ") +
-      static_cast<unsigned>(MAX_RECORD_SECONDS) + "s");
+      String("Recording...\nRelease A\nto send.\nShake: cancel"));
 
   while (samples + CHUNK_SAMPLES <= MAX_SAMPLES)
   {
@@ -809,6 +957,12 @@ void recordQuestion()
 
     if (!M5.BtnA.isPressed())
       break;
+
+    if (shakeDetected())
+    {
+      cancelled = true;
+      break;
+    }
 
     if (!M5.Mic.record(
             pcm + samples,
@@ -842,6 +996,13 @@ void recordQuestion()
 
   M5.Mic.end();
 
+  if (cancelled)
+  {
+    heap_caps_free(wav);
+    showMessage("Cancelled.\nHold A to ask again.");
+    return;
+  }
+
   if (failed)
   {
     heap_caps_free(wav);
@@ -864,6 +1025,21 @@ void recordQuestion()
   Serial.printf(
       "Recorded %.1f seconds\n",
       static_cast<double>(samples) / SAMPLE_RATE);
+
+  // Quiet microphone: boost so the speech model can hear it.
+  int peak = 0;
+  for (size_t i = 0; i < samples; ++i)
+    peak = max(peak, abs(static_cast<int>(pcm[i])));
+  Serial.printf("Peak level: %d\n", peak);
+
+  if (peak > 0 && peak < 12000)
+  {
+    const float gain = 16000.0f / peak;
+    for (size_t i = 0; i < samples; ++i)
+      pcm[i] = static_cast<int16_t>(
+          constrain(static_cast<int>(pcm[i] * gain), -32768, 32767));
+    Serial.printf("Applied gain x%.1f\n", gain);
+  }
 
   writeWavHeader(wav, samples);
 
@@ -895,6 +1071,11 @@ void setup()
   // Voice input only.
   M5.Speaker.end();
   M5.Mic.end();
+
+  prefs.begin("pocketai", false);
+  modelIndex = prefs.getUChar("model", 0);
+  if (modelIndex >= MODEL_COUNT)
+    modelIndex = 0;
 
   showStatus("Pocket AI");
   delay(500);
@@ -944,8 +1125,11 @@ void loop()
   if (M5.BtnA.isPressed() || M5.BtnB.isPressed())
     lastActivity = millis();
 
-  // A is the only control needed: tap = next (Home -> Battery -> Home,
-  // answer pages -> Home), hold = record.
+  // A is the only control needed:
+  //   hold          = record (shake while recording cancels)
+  //   tap           = next: Home -> Battery -> Home, answer pages -> Home
+  //   double tap    = switch chat model
+  //   shake (answer screen) = ask the last question again
   if (waitForARelease)
   {
     if (!M5.BtnA.isPressed())
@@ -955,19 +1139,20 @@ void loop()
   }
   else
   {
-    // On Home, a press records immediately. On the answer and battery
-    // screens a quick tap of A acts like B (next page / refresh / home);
-    // holding A for A_HOLD_MS starts recording instead.
+    // Status screens (busy) record immediately; elsewhere a quick tap is
+    // a navigation tap and holding for A_HOLD_MS starts recording.
     const bool tapMode = currentScreen != Screen::Status;
 
-    if (!tapMode && M5.BtnA.wasPressed())
+    if (!tapMode)
     {
-      recordQuestion();
-      resetButtonState();
-      return;
+      if (M5.BtnA.wasPressed())
+      {
+        recordQuestion();
+        resetButtonState();
+        return;
+      }
     }
-
-    if (tapMode)
+    else
     {
       if (M5.BtnA.isPressed() && M5.BtnA.pressedFor(A_HOLD_MS))
       {
@@ -978,10 +1163,36 @@ void loop()
 
       if (M5.BtnA.wasReleased() && !M5.BtnA.wasReleasefor(A_HOLD_MS))
       {
-        bShortAction(true);
+        ++tapCount;
+        lastTapAt = millis();
+      }
+
+      if (tapCount > 0 && !M5.BtnA.isPressed() &&
+          millis() - lastTapAt >= TAP_WINDOW_MS)
+      {
+        if (tapCount == 1)
+        {
+          bShortAction(true);
+        }
+        else
+        {
+          modelIndex = (modelIndex + 1) % MODEL_COUNT;
+          prefs.putUChar("model", static_cast<uint8_t>(modelIndex));
+          showHome();
+        }
+        tapCount = 0;
         lastActivity = millis();
       }
     }
+  }
+
+  // Shake on the answer screen: ask the last question again.
+  if (currentScreen == Screen::Text && !lastQuestion.isEmpty() &&
+      shakeDetected())
+  {
+    askQuestion(lastQuestion);
+    resetButtonState();
+    return;
   }
 
   // B: short press depends on the current screen.
@@ -1020,6 +1231,19 @@ void loop()
 
       bHoldHandled = false;
     }
+  }
+
+  // Live home-screen items (battery, sleep countdown, low-battery warning).
+  if (currentScreen == Screen::Home && millis() - lastHomeDraw >= 1000)
+    drawHomeDynamic();
+
+  // Warn shortly before idle sleep on the other screens.
+  if (
+      (currentScreen == Screen::Text || currentScreen == Screen::Battery) &&
+      millis() - lastHomeDraw >= 1000)
+  {
+    lastHomeDraw = millis();
+    drawSleepWarning();
   }
 
   // Refresh battery information only on its own page.
