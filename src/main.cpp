@@ -71,6 +71,8 @@ bool waitForBRelease = false;
 bool bHoldHandled = false;
 bool sleepPending = false;
 unsigned long lastActivity = 0;
+constexpr unsigned long A_HOLD_MS = 350;
+void bShortAction(bool leaveAtEnd);
 
 unsigned long lastBatteryRefresh = 0;
 
@@ -142,8 +144,8 @@ void showPage()
 
   M5.Display.print(
       nextPageStart < screenText.length()
-          ? "B:next  Hold B:home"
-          : "B:first Hold B:home");
+          ? "Tap A:next Hold:ask"
+          : "Tap A:home Hold:ask");
 }
 
 void showMessage(const String &text)
@@ -170,8 +172,7 @@ void showHome()
   M5.Display.printf(
       "Max: %u seconds\n",
       static_cast<unsigned>(MAX_RECORD_SECONDS));
-  M5.Display.println("B: battery");
-  M5.Display.println("B 1s:home 3s:sleep");
+  M5.Display.println("Tap A: battery");
   M5.Display.println(
       WiFi.status() == WL_CONNECTED
           ? "WiFi: connected"
@@ -211,8 +212,8 @@ void showBatteryPage()
       charging ? "Charging" : "Not charging");
 
   M5.Display.println();
+  M5.Display.println("Tap A: home");
   M5.Display.println("Hold A: ask");
-  M5.Display.println("B 1s:home 3s:sleep");
 }
 
 // Ignore buttons held during blocking network operations.
@@ -906,6 +907,34 @@ void setup()
   resetButtonState();
 }
 
+// ---------- B-button alternatives ----------
+// A case makes B hard to press, so the same actions are reachable by
+// shaking the device (IMU). The power button is owned by the PMIC.
+
+// Same as a short press of B. From shake/PWR, the end of a long answer
+// returns home instead of wrapping to the first page.
+void bShortAction(bool leaveAtEnd)
+{
+  if (currentScreen == Screen::Battery && leaveAtEnd)
+  {
+    showHome();
+  }
+  else if (currentScreen == Screen::Home || currentScreen == Screen::Battery)
+  {
+    showBatteryPage();
+  }
+  else if (currentScreen == Screen::Text && !screenText.isEmpty())
+  {
+    if (leaveAtEnd && nextPageStart >= screenText.length())
+    {
+      showHome();
+      return;
+    }
+    pageStart = nextPageStart < screenText.length() ? nextPageStart : 0;
+    showPage();
+  }
+}
+
 // ---------- Main loop ----------
 
 void loop()
@@ -915,7 +944,8 @@ void loop()
   if (M5.BtnA.isPressed() || M5.BtnB.isPressed())
     lastActivity = millis();
 
-  // A: hold to record.
+  // A is the only control needed: tap = next (Home -> Battery -> Home,
+  // answer pages -> Home), hold = record.
   if (waitForARelease)
   {
     if (!M5.BtnA.isPressed())
@@ -923,11 +953,35 @@ void loop()
       waitForARelease = false;
     }
   }
-  else if (M5.BtnA.wasPressed())
+  else
   {
-    recordQuestion();
-    resetButtonState();
-    return;
+    // On Home, a press records immediately. On the answer and battery
+    // screens a quick tap of A acts like B (next page / refresh / home);
+    // holding A for A_HOLD_MS starts recording instead.
+    const bool tapMode = currentScreen != Screen::Status;
+
+    if (!tapMode && M5.BtnA.wasPressed())
+    {
+      recordQuestion();
+      resetButtonState();
+      return;
+    }
+
+    if (tapMode)
+    {
+      if (M5.BtnA.isPressed() && M5.BtnA.pressedFor(A_HOLD_MS))
+      {
+        recordQuestion();
+        resetButtonState();
+        return;
+      }
+
+      if (M5.BtnA.wasReleased() && !M5.BtnA.wasReleasefor(A_HOLD_MS))
+      {
+        bShortAction(true);
+        lastActivity = millis();
+      }
+    }
   }
 
   // B: short press depends on the current screen.
@@ -962,28 +1016,7 @@ void loop()
       }
       sleepPending = false;
       if (!bHoldHandled)
-      {
-        if (currentScreen == Screen::Home)
-        {
-          showBatteryPage();
-        }
-        else if (
-            currentScreen == Screen::Text &&
-            !screenText.isEmpty())
-        {
-          pageStart =
-              nextPageStart < screenText.length()
-                  ? nextPageStart
-                  : 0;
-
-          showPage();
-        }
-        else if (
-            currentScreen == Screen::Battery)
-        {
-          showBatteryPage();
-        }
-      }
+        bShortAction(false);
 
       bHoldHandled = false;
     }

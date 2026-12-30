@@ -16,15 +16,17 @@ LLM, shown on the built-in screen.
 
 ### Screens
 
-- **Home** - instructions and Wi-Fi status. Shown at boot and whenever you
-  hold **Button B** for one second.
-- **Answer** - shown after a question is answered. Short-press **Button B**
-  to page through long replies.
-- **Battery** - short-press **Button B** from the home screen to view
-  battery level and charging status; it auto-refreshes every 2 seconds
-  while shown.
+- **Home** - instructions and Wi-Fi status. Shown at boot and when you
+  tap **Button A** from the battery screen or past the last answer page.
+- **Answer** - shown after a question is answered. Tap **Button A** to page
+  through long replies; after the last page it returns home.
+- **Battery** - tap **Button A** from the home screen to view battery level
+  and charging status; it auto-refreshes every 2 seconds while shown. Tap
+  again to return home.
 
-Holding **Button B** for one second always returns to the home screen.
+**Button A is the only control needed:** tap (under 0.35 s) to move between
+screens, hold to record. Button B still works as before but is optional. The
+device deep-sleeps after being idle.
 
 ## Hardware
 
