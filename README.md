@@ -7,26 +7,43 @@ LLM, shown on the built-in screen.
 ## How it works
 
 1. Hold **Button A** and speak; release to stop recording (max 30 seconds).
+   Shake the device while recording to cancel.
 2. The recording is uploaded to [OpenRouter](https://openrouter.ai) for
-   transcription by a speech-to-text model (`fish-audio/transcribe-2-pro:free`).
-3. The transcribed text is sent to a chat model (`nvidia/nemotron-3.5-super-vl:free`) and the
-   reply is shown on screen.
-4. You can also type a question into the Serial Monitor instead of speaking;
-   the reply is shown the same way.
+   transcription (`fish-audio/transcribe-2-pro:free`, falling back to
+   `openai/whisper-large-v3-turbo`). OpenCode Go has no transcription
+   endpoint.
+3. The question is sent to the selected chat model and the reply is shown on
+   screen. The last three exchanges are sent too, so follow-up questions work;
+   the conversation is forgotten after 5 minutes of silence or a reboot.
+4. You can also type a question into the Serial Monitor instead of speaking.
+
+Chat uses your OpenCode Go key; speech-to-text uses an OpenRouter key.
+There is no spoken (text-to-speech) reply, because OpenCode Go has no audio
+output.
+
+### Controls (Button A only)
+
+| Gesture | Action |
+| --- | --- |
+| Hold A | Record a question |
+| Tap A | Home -> Battery -> Home; on an answer, next page, then Home |
+| Double-tap A | Switch chat model (saved across sleep) |
+| Shake on an answer | Ask the last question again (retry) |
+| Shake while recording | Cancel the recording |
+
+Chat models: Haiku 5.5, GPT-6 Luna, Grok 4.7, DeepSeek Flash, GLM Flash. If
+the chosen model is rate-limited or unavailable, the next one is tried.
 
 ### Screens
 
-- **Home** - instructions and Wi-Fi status. Shown at boot and when you
-  tap **Button A** from the battery screen or past the last answer page.
-- **Answer** - shown after a question is answered. Tap **Button A** to page
-  through long replies; after the last page it returns home.
-- **Battery** - tap **Button A** from the home screen to view battery level
-  and charging status; it auto-refreshes every 2 seconds while shown. Tap
-  again to return home.
+- **Home** - controls, selected model, Wi-Fi status, battery level (red when
+  20% or lower and not charging, with a LOW BATTERY warning) and a countdown
+  to idle sleep.
+- **Answer** - shown after a question is answered. Within 15 seconds of idle
+  sleep a "Sleep in Ns" bar appears at the bottom.
+- **Battery** - battery level and charging status, refreshed every 2 seconds.
 
-**Button A is the only control needed:** tap (under 0.35 s) to move between
-screens, hold to record. Button B still works as before but is optional. The
-device deep-sleeps after being idle.
+The device deep-sleeps after 2 idle minutes; press A to wake it.
 
 ## Hardware
 
@@ -38,7 +55,7 @@ device deep-sleeps after being idle.
    VSCode](https://platformio.org/install/ide?install=vscode) or the
    [PlatformIO Core CLI](https://platformio.org/install/cli).
 2. Copy `include/secrets.h.example` to `include/secrets.h` and fill in your
-   Wi-Fi credentials and [OpenRouter API key](https://openrouter.ai/keys).
+   Wi-Fi credentials and OpenCode Go API key.
    This file is gitignored and should never be committed.
 3. Build and upload (PlatformIO auto-detects the device's serial port on
    both Windows and macOS):
@@ -89,26 +106,19 @@ Repeat on battery and USB power.
 
 ## Chat model
 
-If `OPENCODE_API_KEY` is set in `secrets.h`, chat first uses `grok-4.7` via
-an OpenCode Go subscription (the request sends the required
-`x-opencode-session` header). On a rate limit or error it falls back to
-`nvidia/nemotron-3.5-super-vl:free` on OpenRouter, then
-`meta/muse-ember-1.1:free`. With no OpenCode key, only the OpenRouter models
-are used. Models are pinned, avoiding random selection of specialized models such as
-safety classifiers. Free availability and rate limits can change. The model
-returned by OpenRouter is logged in Serial Monitor for every successful
-chat response, including empty answers.
+Chat uses the model selected by double-tapping A (default `claude-haiku-5-5`)
+through an OpenCode Go subscription; the request sends the required
+`x-opencode-session` header. On a rate limit or error, the next model in the
+list in `src/main.cpp` (`MODELS`) is tried once. The model that answered is
+logged in Serial Monitor for every successful response, including empty ones.
 
 A newer release does not guarantee a newer knowledge cutoff. The stick has
 no web-search integration, so current events and other live facts may still
-be outdated. Changing the model does not add internet access.
+be outdated.
 
 ## Speech-to-text model
 
-Pinned to `fish-audio/transcribe-2-pro:free` via OpenRouter for transcribing
-recorded audio before it is sent to the chat model, with a fallback to
-`openai/whisper-large-v3-turbo` (the cheapest paid transcription model) if
-the primary is rate-limited or unavailable. Accuracy depends on the model used and on microphone input
-quality; there is no local/offline fallback if OpenRouter is unreachable.
-The model used is logged in Serial Monitor for every successful
-transcription.
+Pinned to `fish-audio/transcribe-2-pro:free` via OpenRouter, with a fallback
+to `openai/whisper-large-v3-turbo` (the cheapest paid model) if the primary is
+rate-limited or unavailable. Quiet recordings are boosted before upload. There
+is no offline fallback. The model used is logged in Serial Monitor.
